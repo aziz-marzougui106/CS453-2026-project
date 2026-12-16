@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <sched.h>
 #define K 4                    // old versions per word (compile-time; start with 0, then 1, then 4)
+#define LARGE_SEGMENT (1u<<20)   // segments with more words than this keep no old versions (memory!)
 
 static inline void cpu_relax(void) {
 #if defined(__x86_64__) || defined(__i386__)
@@ -42,6 +43,8 @@ typedef _Atomic uint64_t cell_t;
 typedef struct {
     cell_t *cells;     // nwords * stride cells, calloc'd (all zero = valid)
     size_t nwords;
+    unsigned kv;       // old versions kept per word in THIS segment (K, or 0 for a large segment)
+    size_t stride;     // cells per word = (1+kv)*(1+n)
 } segment;
 
 // word i starts at cells + i*stride:
@@ -63,7 +66,6 @@ typedef struct {
     alignas(64)
     size_t size, align;
     size_t n;                  // 64-bit chunks per value = max(1, align/8)
-    size_t stride;             // cells per word = 1 + n + K*(1+n)
     unsigned align_shift;
 
     _Atomic(segment*) segs[MAX_SEGMENTS];   // index = segment id
@@ -81,6 +83,12 @@ typedef struct{
     uint64_t ver;
 }entry_t;
 
+typedef struct{
+    cell_t *w;
+    uint64_t ver;
+    unsigned kv;         // old versions of this word (needed at write-back)
+}wentry_t;
+
 
 
 typedef struct{
@@ -91,7 +99,7 @@ typedef struct{
     entry_t *rs;       // read set (RW only)
     size_t rn, rcap;
 
-    entry_t *ws;       // write set; ver = version the word had before we locked it (commit)
+    wentry_t *ws;       // write set; ver = version the word had before we locked it (commit)
     uint64_t *wval;                                // wcap * n buffered values
     size_t wn, wcap;                               // lookup: linear scan for now
 
@@ -101,11 +109,15 @@ typedef struct{
 }transaction;
 
 static segment* segment_new(shared_region* shr, size_t nwords){
-    if(nwords > SIZE_MAX/(shr->stride*sizeof(cell_t))) return NULL;
+    unsigned kv= nwords>LARGE_SEGMENT?0:K;
+    size_t stride= (1+kv)*(1+shr->n);
+    if(nwords > SIZE_MAX/(stride*sizeof(cell_t))) return NULL;
     segment* s= malloc(sizeof(segment));
     if(!s) return NULL;
-    if(!(s->cells=calloc(nwords*shr->stride,sizeof(cell_t)))){free(s);return NULL;}
+    if(!(s->cells=calloc(nwords*stride,sizeof(cell_t)))){free(s);return NULL;}
     s->nwords=nwords;
+    s->kv=kv;
+    s->stride=stride;
     return s;
 }
 static void segment_delete(segment* s){
@@ -126,7 +138,6 @@ shared_t tm_create(size_t size, size_t align){
     memset(shr,0,sizeof(shared_region));
     shr->align=align;shr->size=size;
     shr->n= 1>=(align/8)?1:align/8;
-    shr->stride= 1+shr->n+K*(1+shr->n);
     shr->align_shift = (unsigned)__builtin_ctzll(align);   // log2(align): offset>>align_shift == offset/align
     atomic_init(&shr->gvc,1);atomic_flag_clear(&shr->lock);
     for(size_t i=0;i<MAX_SLOTS;++i) atomic_init(&shr->slots[i].v,SLOT_IDLE);
@@ -173,11 +184,12 @@ void tm_destroy(shared_t shared){
     free(shr);
 }
 
-static cell_t* word_of(shared_region* shr,uint64_t addr){
+static cell_t* word_of(shared_region* shr,uint64_t addr,unsigned* kv){
     size_t seg_id = addr>> OFFSET_BITS;
     size_t word_id= (addr&OFFSET_MASK)>> shr->align_shift;//i guess to return always the first byte of the word
     segment* s= atomic_load_explicit(&shr->segs[seg_id],memory_order_relaxed);
-    return s->cells +(shr->stride*word_id);
+    *kv= s->kv;
+    return s->cells +(s->stride*word_id);
 }
 
 static bool ids_append(id_list* dst, uint32_t const* src, size_t n) {
@@ -230,7 +242,7 @@ tx_t tm_begin(shared_t shared, bool is_ro){
     shared_region* shr = (shared_region*) shared;
     if(!trx) return invalid_tx;
     trx->ro=is_ro;
-    if(!(trx->ws = calloc(INITIAL_CAPACITY,sizeof(entry_t)))) goto free_trx;
+    if(!(trx->ws = calloc(INITIAL_CAPACITY,sizeof(wentry_t)))) goto free_trx;
     if(!(trx->rs=calloc(INITIAL_CAPACITY,sizeof(entry_t)))) goto free_ws;
     if(!(trx->wval=calloc(INITIAL_CAPACITY*shr->n,sizeof(uint64_t)))) goto free_rs;
     trx->wn=trx->rn=0;
@@ -320,11 +332,11 @@ static inline bool seq_read(cell_t* obj, size_t n, size_t align,
 }
 
 // Find the value that was current at snapshot S among the old records.
-static inline bool read_old(cell_t* obj, size_t n, size_t align, uint64_t S, void* dst)
+static inline bool read_old(cell_t* obj, size_t n, size_t align, uint64_t S, void* dst, unsigned kv)
 {
     size_t const bytes = align < 8 ? align : 8;
     cell_t* rec = obj + 1 + n;                         // first old record
-    for (unsigned j = 0; j < K; ++j, rec += 1 + n) {
+    for (unsigned j = 0; j < kv; ++j, rec += 1 + n) {
         if (atomic_load_explicit(&rec[0], memory_order_acquire) <= S) {   // newest with ts <= S
             for (size_t c = 0; c < n; ++c) {
                 uint64_t x = atomic_load_explicit(&rec[1 + c], memory_order_relaxed);
@@ -362,7 +374,8 @@ bool tm_read(shared_t shared, tx_t tx, void const* source, size_t size, void* ta
     transaction* trx= (transaction*) tx;
     size_t steps= size>>shr->align_shift;
     for(size_t i=0;i<steps;++i){
-        cell_t *c = word_of(shr,(uintptr_t)source+i*shr->align);
+        unsigned kv;
+        cell_t *c = word_of(shr,(uintptr_t)source+i*shr->align,&kv);
         char* dst= (char*)target+i*shr->align;
         vlock_t v1;
         if(trx->ro){
@@ -378,7 +391,7 @@ bool tm_read(shared_t shared, tx_t tx, void const* source, size_t size, void* ta
                     if(!seq_read(c,shr->n,shr->align,dst,&v1)) continue;   // got locked meanwhile
                     if(VER(v1)>trx->snap) continue;   // overwritten meanwhile: next round goes back in time
                 }else{
-                    bool found=read_old(c,shr->n,shr->align,trx->snap,dst);
+                    bool found=read_old(c,shr->n,shr->align,trx->snap,dst,kv);
                     atomic_thread_fence(memory_order_acquire);
                     if (atomic_load_explicit(&c[0], memory_order_relaxed) != v1) continue;  // commit shifted records
                     if(!found){tx_abort(trx,shr,0);return false;}
@@ -417,10 +430,10 @@ static inline void set_value(uint64_t* dst,void const* src,size_t align){
     if(align<8) dst[0]=0;               // words smaller than a chunk: no stale bytes
     memcpy(dst,src,align);
 }
-static inline bool append_write(transaction* trx,cell_t* obj,void const* value,size_t nchunks,size_t align){
+static inline bool append_write(transaction* trx,cell_t* obj,unsigned kv,void const* value,size_t nchunks,size_t align){
     if(trx->wn==trx->wcap){
         size_t ncap= 2*trx->wcap;
-        entry_t* ws= realloc(trx->ws,ncap*sizeof(entry_t));
+        wentry_t* ws= realloc(trx->ws,ncap*sizeof(wentry_t));
         if(!ws) return false;
         trx->ws= ws;
         uint64_t* wval= realloc(trx->wval,ncap*nchunks*sizeof(uint64_t));
@@ -428,8 +441,9 @@ static inline bool append_write(transaction* trx,cell_t* obj,void const* value,s
         trx->wval= wval;
         trx->wcap=ncap;
     }
-    entry_t* entry = trx->ws+trx->wn;
+    wentry_t* entry = trx->ws+trx->wn;
     entry->w=obj;
+    entry->kv=kv;
     set_value(trx->wval+trx->wn*nchunks,value,align);
     trx->wn++;
     return true;
@@ -440,10 +454,11 @@ bool tm_write(shared_t shared, tx_t tx, void const* source, size_t size, void* t
     size_t steps= size>>shr->align_shift;
     for(size_t i=0;i<steps;++i){
         void const* value= (char const*)source+ i*shr->align;
-        cell_t* cell= word_of(shr,(uintptr_t)target+ i*shr->align);
+        unsigned kv;
+        cell_t* cell= word_of(shr,(uintptr_t)target+ i*shr->align,&kv);
         long w= wset_find(trx,cell);
         if(w>=0) set_value(trx->wval+(size_t)w*shr->n,value,shr->align);
-        else if(!append_write(trx,cell,value,shr->n,shr->align)){tx_abort(trx,shr,0);return false;}
+        else if(!append_write(trx,cell,kv,value,shr->n,shr->align)){tx_abort(trx,shr,0);return false;}
     }
     return true;
 }
@@ -451,15 +466,15 @@ bool tm_write(shared_t shared, tx_t tx, void const* source, size_t size, void* t
 // Write-back of one word, called with its lock held: old records move one place down
 // (the oldest is dropped), the current value becomes old record 0 with ts = version it
 // had, the new value becomes current, and the unlock publishes the new version.
-static inline void shift_down_old(cell_t* obj,uint64_t wv,uint64_t old_ver,uint64_t* new_word,size_t n){
+static inline void shift_down_old(cell_t* obj,uint64_t wv,uint64_t old_ver,uint64_t* new_word,size_t n,unsigned kv){
     size_t rec= 1+n;
-    for(size_t j=K;j>1;--j){            // old record j-1 <- old record j-2 (old record j-1 sits at obj+rec*j)
+    for(size_t j=kv;j>1;--j){            // old record j-1 <- old record j-2 (old record j-1 sits at obj+rec*j)
         cell_t* record= obj+rec*j;
         cell_t* pre_record= obj+rec*(j-1);
         for(size_t c=0;c<rec;++c)
             atomic_store_explicit(&record[c],atomic_load_explicit(&pre_record[c],memory_order_relaxed),memory_order_relaxed);
     }
-    if(K>0){
+    if(kv>0){
         cell_t* first= obj+rec;
         atomic_store_explicit(&first[0],old_ver,memory_order_relaxed);   // ts = plain version, not the lock word
         for(size_t c=0;c<n;++c)
@@ -498,7 +513,7 @@ bool tm_end(shared_t shared, tx_t tx){
         if(!validate(trx,shr,true)) {tx_abort(trx,shr,trx->wn);return false;}
     }
     for(size_t i =0;i<trx->wn;++i){
-        shift_down_old(trx->ws[i].w,wv,trx->ws[i].ver,trx->wval+i*shr->n,shr->n);
+        shift_down_old(trx->ws[i].w,wv,trx->ws[i].ver,trx->wval+i*shr->n,shr->n,trx->ws[i].kv);
     }
     if(trx->frees.count>0){
         spin_lock(&shr->lock);
