@@ -32,6 +32,7 @@ static inline void spin_unlock(atomic_flag* f) {
 #define MAX_SLOTS 256
 #define SLOT_IDLE UINT64_MAX             // a slot nobody uses
 #define INITIAL_CAPACITY 4
+#define WSET_LINEAR_MAX 16               // write set lookups: linear scan up to this size, hash index above
 #define LOCKED_SPINS  1000               // RO: wait this long on a locked word (commits are short)
 #define LOCKED_YIELDS 16                 // ...then yield this many times before aborting
 
@@ -101,7 +102,9 @@ typedef struct{
 
     wentry_t *ws;       // write set; ver = version the word had before we locked it (commit)
     uint64_t *wval;                                // wcap * n buffered values
-    size_t wn, wcap;                               // lookup: linear scan for now
+    size_t wn, wcap;                               // lookup: linear scan while small, else hash index
+    uint32_t* wtab; size_t wtab_cap;               // hash index into ws (idx+1, 0 = empty), size = power of 2
+    bool wtab_on;
 
     id_list allocs;             // segments to undo on abort
     id_list frees;             // segments to retire on commit
@@ -208,7 +211,7 @@ static bool ids_append(id_list* dst, uint32_t const* src, size_t n) {
 // Free everything the transaction owns and give its slot back.
 static void tx_release(transaction* trx,shared_region* shr){
     atomic_store_explicit(&shr->slots[trx->slot].v,SLOT_IDLE,memory_order_release);
-    free(trx->rs);free(trx->ws);free(trx->wval);
+    free(trx->rs);free(trx->ws);free(trx->wval);free(trx->wtab);
     free(trx->allocs.ids);
     free(trx->frees.ids);
     free(trx);
@@ -275,10 +278,38 @@ tx_t tm_begin(shared_t shared, bool is_ro){
     return invalid_tx;
 }
 
+static inline size_t wtab_hash(cell_t* obj, size_t cap) {
+    return (size_t)((((uintptr_t)obj >> 4) * 0x9E3779B97F4A7C15ull) >> 20) & (cap - 1);
+}
+// (Re)build the hash index so that it holds all wn entries with load factor <= 1/2.
+static bool wtab_build(transaction* trx) {
+    size_t cap = trx->wtab_cap ? trx->wtab_cap : 64;
+    while (cap < 2 * trx->wn) cap *= 2;
+    uint32_t* tab = calloc(cap, sizeof(uint32_t));
+    if (!tab) return false;
+    free(trx->wtab);
+    trx->wtab = tab; trx->wtab_cap = cap;
+    for (size_t i = 0; i < trx->wn; ++i) {
+        size_t h = wtab_hash(trx->ws[i].w, cap);
+        while (tab[h]) h = (h + 1) & (cap - 1);
+        tab[h] = (uint32_t)(i + 1);
+    }
+    trx->wtab_on = true;
+    return true;
+}
 static inline long wset_find(transaction const* trx, cell_t* obj) {
-    for (size_t i = 0; i < trx->wn; ++i)
-        if (trx->ws[i].w == obj) return (long)i;
-    return -1;
+    if (!trx->wtab_on) {
+        for (size_t i = 0; i < trx->wn; ++i)
+            if (trx->ws[i].w == obj) return (long)i;
+        return -1;
+    }
+    size_t h = wtab_hash(obj, trx->wtab_cap);
+    for (;;) {
+        uint32_t e = trx->wtab[h];
+        if (!e) return -1;
+        if (trx->ws[e - 1].w == obj) return (long)e - 1;
+        h = (h + 1) & (trx->wtab_cap - 1);
+    }
 }
 static bool validate(transaction* trx,shared_region* shr, bool committing) {
     for (size_t i = 0; i < trx->rn; ++i) {
@@ -446,6 +477,12 @@ static inline bool append_write(transaction* trx,cell_t* obj,unsigned kv,void co
     entry->kv=kv;
     set_value(trx->wval+trx->wn*nchunks,value,align);
     trx->wn++;
+    if(trx->wtab_on){
+        if(2*trx->wn>trx->wtab_cap) return wtab_build(trx);       // grow the index
+        size_t h= wtab_hash(obj,trx->wtab_cap);
+        while(trx->wtab[h]) h=(h+1)&(trx->wtab_cap-1);
+        trx->wtab[h]=(uint32_t)trx->wn;                           // index+1 of the entry just added
+    }else if(trx->wn>WSET_LINEAR_MAX) return wtab_build(trx);
     return true;
 }
 bool tm_write(shared_t shared, tx_t tx, void const* source, size_t size, void* target){
